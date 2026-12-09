@@ -21,7 +21,7 @@ tcmalloc = ["dep:vyges-tcmalloc-lib"]
 [dependencies]
 # The database is the substrate and the output: ifp reads the tech/site grid and writes the die
 # area, the rows, and the core area those rows cover.
-vyges-opendb = { git = "https://github.com/vyges-tools/opendb.git", branch = "main" }
+vyges-opendb = { git = "https://github.com/vyges-tools/opendb.git", branch = "repin-b6cfa691" }
 vyges-events = { git = "https://github.com/vyges-tools/events.git", branch = "main", default-features = false }
 serde_json = "1"
 
