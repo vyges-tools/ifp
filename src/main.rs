@@ -9,7 +9,10 @@
 //! 2 usage/read/write error.
 
 use std::process::ExitCode;
-use vyges_ifp::{plan, Instance, OrientedSite, Plan, PlanError, Rect, RowParity, Site};
+use vyges_ifp::{
+    plan_with_core_masters, CoreMaster, Instance, OrientedSite, Plan, PlanError, PowerOffsetLine,
+    Rail, Rect, RowParity, Site,
+};
 use vyges_opendb::Db;
 
 /// A diagnostic as a structured event (`vyges-events/1.0`) rather than a bare stderr line: after the
@@ -502,6 +505,88 @@ fn reference_code(msg: &str) -> Option<(&str, u16, &str)> {
 }
 
 
+/// **R16**'s lines, as `findPowerOffsetSites` prints them.
+fn emit_power_offset_log(log: &[PowerOffsetLine], dbu: f64) {
+    use vyges_events::{Event, Severity};
+    for line in log {
+        let (sev, code, text, site) = match line {
+            PowerOffsetLine::Disagree { site, bottom } => (
+                Severity::Warn,
+                "IFP-RAIL-DISAGREE",
+                format!(
+                    "IFP-0067 CORE masters on site {site} disagree on power rails (using bottom {}).",
+                    bottom.as_str()
+                ),
+                site,
+            ),
+            PowerOffsetLine::NotOffset { site, base } => (
+                Severity::Warn,
+                "IFP-RAIL-NOT-OFFSET",
+                format!(
+                    "IFP-0068 Site {site} is an even multiple of site {base} but its cells have \
+                     different bottom and top power rails; rows not offset."
+                ),
+                site,
+            ),
+            PowerOffsetLine::Offset { site, base, dy } => (
+                Severity::Info,
+                "IFP-RAIL-OFFSET",
+                format!(
+                    "IFP-0066 Offsetting rows for site {site} by {:.3}um to align power rails \
+                     with site {base}.",
+                    *dy as f64 / dbu
+                ),
+                site,
+            ),
+        };
+        emit_line(
+            &Event::new("vyges-ifp", sev, text)
+                .with_code(code)
+                .with_objects(vec![format!("site:{site}")]),
+        );
+    }
+}
+
+/// **R16**'s input: every CORE-class master of every library (libraries, then masters, in
+/// database order — the first voter per site wins, so the order is part of the rule) that names
+/// a site, with its height and the rails of its supply pins.
+///
+/// The rails are read from each POWER/GROUND terminal's pin shapes on ROUTING layers, terminals
+/// then pins then shapes in database order, as `(kind, y centre)`; the centre is odb's integer
+/// `yCenter`.
+fn core_masters(db: &Db) -> Vec<CoreMaster> {
+    let mut out = Vec::new();
+    let mut routing: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+    for master in db.masters_in_lib_order().unwrap_or_default() {
+        if db.master_get_type(&master).unwrap_or_default() != "CORE" {
+            continue;
+        }
+        let site = db.master_get_site(&master);
+        if site.is_empty() {
+            continue;
+        }
+        let mut shapes = Vec::new();
+        for (term, sig) in db.master_mterms(&master).unwrap_or_default() {
+            let Some(rail) = Rail::from_sig_type(&sig) else { continue };
+            for (layer, _x0, y0, _x1, y1) in db.mterm_pin_boxes(&master, &term).unwrap_or_default() {
+                let is_routing = *routing.entry(layer).or_insert_with(|| {
+                    let name = db.layer_name_by_number(layer);
+                    db.layer_get_type(&name).map(|t| t == "ROUTING").unwrap_or(false)
+                });
+                if is_routing {
+                    shapes.push((rail, (y0 + y1) / 2));
+                }
+            }
+        }
+        out.push(CoreMaster {
+            site,
+            height: db.master_get_height(&master) as i32,
+            rails: vyges_ifp::infer_master_rails(&shapes),
+        });
+    }
+    out
+}
+
 /// Report the plan the way the goldens do (R11), then a census line.
 ///
 /// The upstream message ids are quoted in the text because that is what makes a log diff
@@ -527,6 +612,9 @@ fn emit_events(p: &Plan, dbu: f64, applied: bool, num_insts: usize, instances: &
             .with_code("IFP-CORE-SNAP"),
         );
     }
+
+    // R16: decided at the top of the uniform row builder, so after IFP-0028, before IFP-0001.
+    emit_power_offset_log(&p.power_offset_log, dbu);
 
     // A hybrid floorplan reports its pattern rows first, then a line per hybrid site; a uniform
     // one reports a single line per site. The two constructions are genuinely different, so they
@@ -819,7 +907,9 @@ fn refuse(e: PlanError, dbu: f64) -> ExitCode {
     // assert both: `makeRows` warns IFP-0028 when the core's lower left moved to the site grid,
     // and `makeUniformRows` warns IFP-0061 for every site that produced no rows. Only then does
     // IFP-0065 abort. Emitting the error alone is a faithful message in the wrong call sequence.
-    if let PlanError::NoRows { core_requested, core_snapped, ref empty_sites } = e {
+    if let PlanError::NoRows { core_requested, core_snapped, ref empty_sites, ref power_offset_log } =
+        e
+    {
         if core_snapped.x_min != core_requested.x_min || core_snapped.y_min != core_requested.y_min
         {
             emit_line(
@@ -835,6 +925,7 @@ fn refuse(e: PlanError, dbu: f64) -> ExitCode {
                 .with_code("IFP-CORE-SNAPPED"),
             );
         }
+        emit_power_offset_log(power_offset_log, dbu);
         for site in empty_sites {
             emit_line(
                 &Event::new(
@@ -1145,6 +1236,12 @@ fn run_polygon(
         }
         let snapped_bbox = Rect::new(clx, cly, core_bbox.x_max, core_bbox.y_max);
 
+        // R16: once, before the per-site loop (and so before its IFP-1001 check).
+        let (offset_sites, power_offset_log) = vyges_ifp::find_power_offset_sites(
+            base, &ordered, &cli.flipped, &core_masters(db),
+        );
+        emit_power_offset_log(&power_offset_log, dbu_f);
+
         for site in &ordered {
             if site.height % base.height != 0 {
                 diag!(
@@ -1155,8 +1252,9 @@ fn run_polygon(
                 return ExitCode::from(1);
             }
             let flipped = cli.flipped.iter().any(|f| f == &site.name);
+            let y_offset = if offset_sites.contains(&site.name) { base.height } else { 0 };
             let made = vyges_ifp::polygon_rows(
-                site, &core_poly, snapped_bbox, cli.parity, flipped, rows.len(),
+                site, &core_poly, snapped_bbox, cli.parity, flipped, rows.len(), y_offset,
             );
             per_site.push((site.name.clone(), made.len()));
             rows.extend(made);
@@ -1480,7 +1578,7 @@ fn run_with(cli: Cli) -> ExitCode {
     // hybrid parity, incompatible sites, no rows) comes AFTER the evaluator's own messages, and
     // the census at the end counts the cells it inserted.
     let evaluates = core_in.x_min >= 0 && core_in.y_min >= 0;
-    let p = match plan(
+    let p = match plan_with_core_masters(
         die_in,
         core_in,
         &sites,
@@ -1488,6 +1586,7 @@ fn run_with(cli: Cli) -> ExitCode {
         &cli.flipped,
         grid,
         &instances,
+        &core_masters(&db),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -1931,6 +2030,7 @@ pub fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vyges_ifp::plan;
 
     #[test]
     fn a_rect_parses_from_either_separator_and_rejects_the_wrong_arity() {

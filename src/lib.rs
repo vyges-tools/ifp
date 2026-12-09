@@ -155,6 +155,9 @@ pub struct Plan {
     /// Set only for a hybrid floorplan: `(base site name, rows built from its pattern)`. Its
     /// presence is what distinguishes the two constructions, and the two report differently.
     pub pattern_rows: Option<(String, i32)>,
+    /// **R16**'s lines (IFP-0066/67/68), in the order they were printed: after IFP-0028 and
+    /// before the first IFP-0001. Empty on a hybrid floorplan, which never asks.
+    pub power_offset_log: Vec<PowerOffsetLine>,
 }
 
 impl Plan {
@@ -225,6 +228,9 @@ pub enum PlanError {
         core_snapped: Rect,
         /// Sites that yielded no rows, in the order they were visited — one IFP-0061 each.
         empty_sites: Vec<String>,
+        /// The power-rail phase lines (IFP-0066/67/68) `findPowerOffsetSites` printed before
+        /// any row was made.
+        power_offset_log: Vec<PowerOffsetLine>,
     },
     /// Row parity was asked for on a hybrid floorplan (upstream IFP-51).
     ParityWithHybridRows,
@@ -364,6 +370,148 @@ pub fn snap_core_lower_left(core: Rect, site: &Site) -> Rect {
     }
 }
 
+/// A supply terminal's kind, as `dbSigType` names the two that carry a rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rail {
+    Power,
+    Ground,
+}
+
+impl Rail {
+    /// From the signal-type string odb gives an MTerm; anything but the two supplies is `None`.
+    pub fn from_sig_type(t: &str) -> Option<Rail> {
+        match t {
+            "POWER" => Some(Rail::Power),
+            "GROUND" => Some(Rail::Ground),
+            _ => None,
+        }
+    }
+    /// `dbSigType::getString`, the word IFP-0067 prints.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rail::Power => "POWER",
+            Rail::Ground => "GROUND",
+        }
+    }
+    fn other(self) -> Rail {
+        match self {
+            Rail::Power => Rail::Ground,
+            Rail::Ground => Rail::Power,
+        }
+    }
+}
+
+/// **R16** — the `{bottom, top}` rails of one master, from its supply-pin shapes.
+///
+/// `shapes` is every POWER/GROUND pin rectangle on a ROUTING layer as `(rail, y centre)`, in
+/// terminal, then pin, then shape order. The bottom rail is the kind of the shape with the lowest
+/// centre and the top rail the kind with the highest; a tie keeps the FIRST shape met, so the
+/// iteration order is part of the rule. `None` when the master has no such shape.
+pub fn infer_master_rails(shapes: &[(Rail, i32)]) -> Option<(Rail, Rail)> {
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    let (mut bot, mut top) = (None, None);
+    for &(rail, y) in shapes {
+        if y < min_y {
+            min_y = y;
+            bot = Some(rail);
+        }
+        if y > max_y {
+            max_y = y;
+            top = Some(rail);
+        }
+    }
+    Some((bot?, top?))
+}
+
+/// One CORE-class master of the library, reduced to its vote on a site's rail phase (**R16**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMaster {
+    /// The site the master names (`SITE` in its LEF macro).
+    pub site: String,
+    /// The master's height, DBU. Only a master exactly one row of its site tall votes.
+    pub height: i32,
+    /// [`infer_master_rails`] of its supply pins.
+    pub rails: Option<(Rail, Rail)>,
+}
+
+/// A line **R16** prints, in print order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerOffsetLine {
+    /// IFP-0067 (warn): two single-row masters of `site` disagree; the first one's rails stand.
+    Disagree { site: String, bottom: Rail },
+    /// IFP-0068 (warn): an even-multiple site whose bottom and top rails differ is not offset.
+    NotOffset { site: String, base: String },
+    /// IFP-0066 (info): `site`'s rows start `dy` DBU (one base row) above the core.
+    Offset { site: String, base: String, dy: i32 },
+}
+
+/// **R16** (OpenROAD #12344, `findPowerOffsetSites`): which sites start their rows one base-site
+/// row above the core's lower edge, so that their power rails are in phase with the base rows.
+///
+/// The rule, paraphrased:
+/// 1. Each site of the floorplan gets the rails of the first CORE master (libraries in order,
+///    masters in order) that names it, is exactly one row of it tall, and has supply shapes. A
+///    later voter with other rails warns IFP-0067 once per site and changes nothing.
+/// 2. Row 0 of the base site has the base's bottom rail at the core's edge, or its TOP rail when
+///    the base site is flipped (its row 0 is then MX). No vote for the base: no site moves.
+/// 3. Sites visited in NAME order. Only a site an EVEN multiple (2, 4, ...) of the base height
+///    tall is considered — an odd multiple can flip to fix its phase. Such a site with no vote
+///    is skipped; one whose bottom and top rails differ cannot be fixed by a shift (IFP-0068);
+///    one whose bottom rail is not row 0's is offset by one base row (IFP-0066).
+pub fn find_power_offset_sites(
+    base: &Site,
+    sites_by_name: &[&Site],
+    flipped: &[String],
+    core_masters: &[CoreMaster],
+) -> (Vec<String>, Vec<PowerOffsetLine>) {
+    let mut log = Vec::new();
+    let mut site_rails: Vec<(String, (Rail, Rail))> = Vec::new();
+    let mut warned: Vec<String> = Vec::new();
+    for m in core_masters {
+        let Some(site) = sites_by_name.iter().find(|s| s.name == m.site) else { continue };
+        if m.height != site.height {
+            continue;
+        }
+        let Some(rails) = m.rails else { continue };
+        match site_rails.iter().find(|(n, _)| n == &m.site) {
+            None => site_rails.push((m.site.clone(), rails)),
+            Some((_, first)) if *first != rails && !warned.contains(&m.site) => {
+                warned.push(m.site.clone());
+                log.push(PowerOffsetLine::Disagree { site: m.site.clone(), bottom: first.0 });
+            }
+            Some(_) => {}
+        }
+    }
+    let rails_of = |name: &str| site_rails.iter().find(|(n, _)| n == name).map(|(_, r)| *r);
+
+    let mut offset = Vec::new();
+    let Some((base_bot, _)) = rails_of(&base.name) else { return (offset, log) };
+    let row0_bot = if flipped.iter().any(|f| f == &base.name) { base_bot.other() } else { base_bot };
+    for site in sites_by_name {
+        let h = site.height;
+        if site.name == base.name || h <= base.height || h % base.height != 0
+            || (h / base.height) % 2 != 0
+        {
+            continue;
+        }
+        let Some((bot, top)) = rails_of(&site.name) else { continue };
+        if bot != top {
+            log.push(PowerOffsetLine::NotOffset { site: site.name.clone(), base: base.name.clone() });
+            continue;
+        }
+        if bot != row0_bot {
+            offset.push(site.name.clone());
+            log.push(PowerOffsetLine::Offset {
+                site: site.name.clone(),
+                base: base.name.clone(),
+                dy: base.height,
+            });
+        }
+    }
+    (offset, log)
+}
+
 /// Build the floorplan plan: **R2** → **R3** → **R4** → **R6** → **R7** → **R8** → **R9**.
 ///
 /// `sites` is the base site followed by any additional ones; rows are generated for each, in
@@ -385,6 +533,22 @@ pub fn plan(
     mfg_grid: Option<i32>,
     instances: &[Instance],
 ) -> Result<Plan, PlanError> {
+    plan_with_core_masters(die, core, sites, parity, flipped, mfg_grid, instances, &[])
+}
+
+/// [`plan`], with the library's single-row CORE masters, which decide each site's power-rail
+/// phase (**R16**, [`find_power_offset_sites`]). With none given no site is offset.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_core_masters(
+    die: Rect,
+    core: Rect,
+    sites: &[Site],
+    parity: RowParity,
+    flipped: &[String],
+    mfg_grid: Option<i32>,
+    instances: &[Instance],
+    core_masters: &[CoreMaster],
+) -> Result<Plan, PlanError> {
     let die = Rect {
         x_min: snap_to_mfg_grid(die.x_min, mfg_grid),
         y_min: snap_to_mfg_grid(die.y_min, mfg_grid),
@@ -402,6 +566,7 @@ pub fn plan(
         core_requested: core,
         core_snapped: core,
         empty_sites: Vec::new(),
+        power_offset_log: Vec::new(),
     })?;
     for s in sites {
         if s.width <= 0 || s.height <= 0 {
@@ -442,11 +607,17 @@ pub fn plan(
 
     // R4: the horizontal count comes from the BASE site and is shared by every row.
     let rows_x = core_snapped.dx() / base.width;
+    // R16: decided once, before any row (and before the height-multiple check upstream makes
+    // per site inside the row loop), so its lines precede every IFP-0001.
+    let (offset_sites, power_offset_log) =
+        find_power_offset_sites(base, &ordered, flipped, core_masters);
 
     let mut rows = Vec::new();
     let mut rows_per_site = Vec::new();
     for site in &ordered {
-        let rows_y = apply_row_parity(core_snapped.dy() / site.height, parity);
+        let y_offset = if offset_sites.contains(&site.name) { base.height } else { 0 };
+        let available_dy = (core_snapped.dy() - y_offset).max(0);
+        let rows_y = apply_row_parity(available_dy / site.height, parity);
         let flip = i32::from(flipped.iter().any(|f| f == &site.name));
         for r in 0..rows_y {
             rows.push(Row {
@@ -454,7 +625,7 @@ pub fn plan(
                 name: format!("ROW_{}", rows.len()),
                 site: site.name.clone(),
                 x: core_snapped.x_min,
-                y: core_snapped.y_min + r * site.height,
+                y: core_snapped.y_min + y_offset + r * site.height,
                 // R6: alternate, with `flip` shifting the phase.
                 orient: if (r + flip) % 2 == 0 { "R0" } else { "MX" }.to_string(),
                 num_sites: rows_x,
@@ -469,11 +640,12 @@ pub fn plan(
             core_snapped,
             empty_sites: rows_per_site.iter().filter(|(_, n)| *n == 0)
                 .map(|(s, _)| s.clone()).collect(),
+            power_offset_log,
         });
     }
 
     // R9: the core area becomes what the rows cover, not what was asked for.
-    let core_final = core_area_of(&rows, &rows_per_site, sites, core_snapped);
+    let core_final = core_area_of(&rows, sites, core_snapped);
 
     Ok(Plan {
         die,
@@ -483,6 +655,7 @@ pub fn plan(
         core_final,
         rows_per_site,
         pattern_rows: None,
+        power_offset_log,
     })
 }
 
@@ -620,6 +793,7 @@ fn plan_hybrid(
             core_snapped: core,
             empty_sites: rows_per_site.iter().filter(|(_, n)| *n == 0)
                 .map(|(s, _)| s.clone()).collect(),
+            power_offset_log: Vec::new(),
         });
     }
     let core_final = Rect {
@@ -642,6 +816,7 @@ fn plan_hybrid(
         core_final,
         rows_per_site,
         pattern_rows: Some((base.name.clone(), pattern_rows)),
+        power_offset_log: Vec::new(),
     })
 }
 
@@ -661,24 +836,23 @@ fn height_of(row: &Row, sites: &[&Site], pattern: &[OrientedSite]) -> i32 {
         .unwrap_or(0)
 }
 
-/// **R9** — the bounding box the rows cover.
-fn core_area_of(rows: &[Row], per_site: &[(String, i32)], sites: &[Site], snapped: Rect) -> Rect {
+/// **R9** — the bounding box the rows cover (`computeCoreArea` over the uniform rows).
+///
+/// ⚠️ Read from the ROWS, not from a per-site count stacked on the core's y_min: since **R16** a
+/// site's rows may start one base row up, and its top is then one base row higher too.
+fn core_area_of(rows: &[Row], sites: &[Site], snapped: Rect) -> Rect {
     let base = &sites[0];
     let rows_x = rows.first().map(|r| r.num_sites).unwrap_or(0);
-    // Tallest stack across the sites: each site's rows start at the same y_min.
-    let top = per_site
+    let height = |name: &str| sites.iter().find(|s| s.name == name).map(|s| s.height);
+    let y_min = rows.iter().map(|r| r.y).min().unwrap_or(snapped.y_min);
+    let top = rows
         .iter()
-        .filter_map(|(name, n)| {
-            sites
-                .iter()
-                .find(|s| &s.name == name)
-                .map(|s| snapped.y_min + n * s.height)
-        })
+        .filter_map(|r| height(&r.site).map(|h| r.y + h))
         .max()
         .unwrap_or(snapped.y_min);
     Rect {
         x_min: snapped.x_min,
-        y_min: snapped.y_min,
+        y_min,
         x_max: snapped.x_min + rows_x * base.width,
         y_max: top,
     }
@@ -1282,6 +1456,7 @@ mod tests {
                 // ⚠️ The site is VISITED and yields zero rows, so upstream names it in an
                 // IFP-0061 before the fatal IFP-0065 — the error carries that list.
                 empty_sites: vec!["FreePDK45_38x28_10R_NP_162NW_34O".to_string()],
+                power_offset_log: Vec::new(),
             })
         );
         let odd = Site::plain("odd", 380, 2800 + 1);
@@ -1388,6 +1563,7 @@ pub fn intersect_row_with_polygon(row: Rect, polygon: &[(i32, i32)]) -> Vec<Rect
 ///
 /// `first_index` is where global row numbering continues from — upstream names each row from
 /// `block_->getRows().size()` at creation time.
+#[allow(clippy::too_many_arguments)]
 pub fn polygon_rows(
     site: &Site,
     polygon: &[(i32, i32)],
@@ -1395,14 +1571,17 @@ pub fn polygon_rows(
     parity: RowParity,
     flipped: bool,
     first_index: usize,
+    y_offset: i32,
 ) -> Vec<Row> {
     let mut out = Vec::new();
     if site.width <= 0 || site.height <= 0 {
         return out;
     }
-    let total_rows = apply_row_parity(core_bbox.dy() / site.height, parity);
+    // R16: an offset site counts its rows over what is left above the offset, and starts there.
+    let available_dy = (core_bbox.dy() - y_offset).max(0);
+    let total_rows = apply_row_parity(available_dy / site.height, parity);
     let flip = i32::from(flipped);
-    let mut y = core_bbox.y_min;
+    let mut y = core_bbox.y_min + y_offset;
 
     for row_idx in 0..total_rows {
         let band = Rect {
@@ -1762,7 +1941,7 @@ mod polygon_tests {
         let two = vec![(0, 0), (1000, 0), (1000, 200), (0, 200)];
         let site = Site::plain("s", 100, 200);
         let bbox = Rect { x_min: 0, y_min: 0, x_max: 1000, y_max: 600 };
-        let rows = polygon_rows(&site, &two, bbox, RowParity::None, false, 0);
+        let rows = polygon_rows(&site, &two, bbox, RowParity::None, false, 0, 0);
         assert_eq!(rows.len(), 1, "only the band inside the shape makes a row");
         assert_eq!(rows[0].orient, "R0");
         assert_eq!(rows[0].num_sites, 10);
@@ -1777,7 +1956,7 @@ mod polygon_tests {
         let shape = vec![(150, 0), (1000, 0), (1000, 200), (150, 200)];
         let site = Site::plain("s", 100, 200);
         let bbox = Rect { x_min: 150, y_min: 0, x_max: 1000, y_max: 200 };
-        let rows = polygon_rows(&site, &shape, bbox, RowParity::None, false, 0);
+        let rows = polygon_rows(&site, &shape, bbox, RowParity::None, false, 0, 0);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].x, 200, "snapped up from 150");
         // width 850, shifted by 50 -> 800 / 100 = 8
@@ -2334,3 +2513,174 @@ mod make_tracks_tests {
 #[doc(hidden)]
 #[path = "main.rs"]
 pub mod cli_main;
+
+/// **R16** — power-rail phase offset of even-multiple-height sites (OpenROAD #12344).
+#[cfg(test)]
+mod power_offset_tests {
+    use super::*;
+
+    const BASE: &str = "FreePDK45_38x28_10R_NP_162NW_34O";
+
+    fn base() -> Site {
+        Site::plain(BASE, 380, 2800)
+    }
+    fn double() -> Site {
+        Site::plain("DoubleExtSite", 380, 5600)
+    }
+    fn voter(site: &str, height: i32, bot: Rail, top: Rail) -> CoreMaster {
+        CoreMaster { site: site.to_string(), height, rails: Some((bot, top)) }
+    }
+    /// Nangate45's single-row cells: VSS along the bottom edge, VDD along the top.
+    fn nangate_cell() -> CoreMaster {
+        voter(BASE, 2800, Rail::Ground, Rail::Power)
+    }
+    /// Upstream's `DBL_VDD_BOTH`: VDD on both edges, VSS through the middle.
+    fn vdd_both() -> CoreMaster {
+        voter("DoubleExtSite", 5600, Rail::Power, Rail::Power)
+    }
+
+    /// 🔑 Upstream's `multi_height_power_offset`: a 2x site with VDD on both edges over a base
+    /// whose row 0 has VSS at the core edge starts ONE BASE ROW UP (IFP-0066), so its 4 rows sit
+    /// at 1.4, 4.2, 7.0, 9.8 um; the base keeps its 10 rows from the edge. Sites in name order,
+    /// the offset line before both IFP-0001 lines.
+    #[test]
+    fn an_out_of_phase_double_site_starts_one_base_row_up() {
+        let core = Rect::new(0, 0, 40_000, 28_000);
+        let p = plan_with_core_masters(
+            core, core, &[base(), double()], RowParity::None, &[], None, &[],
+            &[nangate_cell(), vdd_both()],
+        )
+        .expect("plans");
+        assert_eq!(p.rows_per_site, vec![("DoubleExtSite".to_string(), 4), (BASE.to_string(), 10)]);
+        let ys: Vec<i32> =
+            p.rows.iter().filter(|r| r.site == "DoubleExtSite").map(|r| r.y).collect();
+        assert_eq!(ys, vec![2800, 8400, 14_000, 19_600]);
+        assert_eq!(p.rows[0].orient, "R0", "the phase counts from the first offset row");
+        assert_eq!(
+            p.power_offset_log,
+            vec![PowerOffsetLine::Offset {
+                site: "DoubleExtSite".into(),
+                base: BASE.into(),
+                dy: 2800
+            }]
+        );
+        // IFP-0101 of the golden: 0..19.95 x 0..14.0 um — the core is what the rows cover.
+        assert_eq!(p.core_final, Rect::new(0, 0, 39_900, 28_000));
+    }
+
+    /// The offset rows are counted over what is LEFT above the offset: a 7-row core holds three
+    /// 2x rows from the edge but only two once shifted up a row.
+    #[test]
+    fn the_row_count_is_taken_over_the_core_above_the_offset() {
+        let core = Rect::new(0, 0, 40_000, 7 * 2800);
+        let p = plan_with_core_masters(
+            core, core, &[base(), double()], RowParity::None, &[], None, &[],
+            &[nangate_cell(), vdd_both()],
+        )
+        .expect("plans");
+        assert_eq!(p.rows_per_site[0], ("DoubleExtSite".to_string(), 3));
+        let core6 = Rect::new(0, 0, 40_000, 6 * 2800);
+        let p = plan_with_core_masters(
+            core6, core6, &[base(), double()], RowParity::None, &[], None, &[],
+            &[nangate_cell(), vdd_both()],
+        )
+        .expect("plans");
+        assert_eq!(p.rows_per_site[0], ("DoubleExtSite".to_string(), 2));
+    }
+
+    /// A double-height master TAGGED with the base site spans two of its rows and does not vote
+    /// for the base's phase (upstream's `DBL_ON_BASE_SITE`): only height == site height counts.
+    #[test]
+    fn a_taller_master_on_a_site_does_not_vote_for_that_site() {
+        let (off, log) = find_power_offset_sites(
+            &base(), &[&double(), &base()], &[],
+            &[voter(BASE, 5600, Rail::Ground, Rail::Ground), vdd_both()],
+        );
+        assert!(off.is_empty() && log.is_empty(), "no base vote, no offset: {off:?} {log:?}");
+    }
+
+    /// With the base site flipped, row 0 is MX and its TOP rail is at the core edge: VDD here,
+    /// which is already the 2x site's bottom rail, so nothing moves.
+    #[test]
+    fn a_flipped_base_puts_its_top_rail_at_the_edge() {
+        let (off, log) = find_power_offset_sites(
+            &base(), &[&double(), &base()], &[BASE.to_string()], &[nangate_cell(), vdd_both()],
+        );
+        assert!(off.is_empty() && log.is_empty());
+    }
+
+    /// Bottom and top rails that differ on an even multiple cannot both match an alternating
+    /// grid, so the site is reported (IFP-0068) and not moved; an ODD multiple is never
+    /// considered at all (it can flip instead), and neither is a site with no voter.
+    #[test]
+    fn only_even_multiples_with_equal_edge_rails_are_offset() {
+        let triple = Site::plain("Triple", 380, 8400);
+        let quad = Site::plain("Quad", 380, 11_200);
+        let (off, log) = find_power_offset_sites(
+            &base(),
+            &[&double(), &base(), &quad, &triple],
+            &[],
+            &[
+                nangate_cell(),
+                voter("DoubleExtSite", 5600, Rail::Ground, Rail::Power),
+                voter("Triple", 8400, Rail::Power, Rail::Power),
+            ],
+        );
+        assert!(off.is_empty());
+        assert_eq!(
+            log,
+            vec![PowerOffsetLine::NotOffset { site: "DoubleExtSite".into(), base: BASE.into() }]
+        );
+    }
+
+    /// The FIRST voter per site stands; a later disagreeing one warns once (IFP-0067, naming the
+    /// standing bottom rail) and changes nothing. The warnings come before any offset line.
+    #[test]
+    fn the_first_voter_wins_and_a_disagreement_warns_once() {
+        let (off, log) = find_power_offset_sites(
+            &base(),
+            &[&double(), &base()],
+            &[],
+            &[
+                vdd_both(),
+                voter("DoubleExtSite", 5600, Rail::Ground, Rail::Ground),
+                voter("DoubleExtSite", 5600, Rail::Ground, Rail::Ground),
+                nangate_cell(),
+            ],
+        );
+        assert_eq!(off, vec!["DoubleExtSite".to_string()]);
+        assert_eq!(
+            log,
+            vec![
+                PowerOffsetLine::Disagree { site: "DoubleExtSite".into(), bottom: Rail::Power },
+                PowerOffsetLine::Offset { site: "DoubleExtSite".into(), base: BASE.into(), dy: 2800 },
+            ]
+        );
+    }
+
+    /// The rails are the kinds of the lowest and highest shape centres; a tie keeps the first
+    /// shape met (strict comparison), so terminal order decides it.
+    #[test]
+    fn rails_come_from_the_extreme_centres_and_ties_keep_the_first() {
+        assert_eq!(
+            infer_master_rails(&[(Rail::Power, 0), (Rail::Power, 5600), (Rail::Ground, 2800)]),
+            Some((Rail::Power, Rail::Power))
+        );
+        assert_eq!(
+            infer_master_rails(&[(Rail::Ground, 0), (Rail::Power, 0), (Rail::Power, 2800)]),
+            Some((Rail::Ground, Rail::Power))
+        );
+        assert_eq!(infer_master_rails(&[]), None);
+    }
+
+    /// The polygon path shifts the same way (upstream's `multi_height_power_offset_polygon`).
+    #[test]
+    fn polygon_rows_start_above_the_offset() {
+        let poly = [(0, 0), (38_000, 0), (38_000, 28_000), (0, 28_000)];
+        let rows = polygon_rows(
+            &double(), &poly, Rect::new(0, 0, 38_000, 28_000), RowParity::None, false, 0, 2800,
+        );
+        let ys: Vec<i32> = rows.iter().map(|r| r.y).collect();
+        assert_eq!(ys, vec![2800, 8400, 14_000, 19_600]);
+    }
+}
