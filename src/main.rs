@@ -1115,7 +1115,6 @@ fn eval_power_intent(db: &mut Db, liberty: &[String]) -> Result<(), ExitCode> {
 fn run_polygon(
     db: &mut Db,
     cli: &Cli,
-    _dbu: i32,
     dbu_f: f64,
     grid: Option<i32>,
     gap: Option<i32>,
@@ -1490,7 +1489,7 @@ fn run_with(cli: Cli) -> ExitCode {
     // `makePolygonRows` in C++, with their own message ids (IFP-1003 where the rectangular path
     // warns IFP-0028, IFP-1001 where it errors IFP-0054). Hybrid sites are refused outright.
     if !cli.die_pts.is_empty() && (cli.die_pts.len() > 4 || cli.core_pts.len() > 4) {
-        return run_polygon(&mut db, &cli, dbu, dbu_f, grid, gap, &sites, &instances);
+        return run_polygon(&mut db, &cli, dbu_f, grid, gap, &sites, &instances);
     }
 
     // ⛔ **`make_rows` READS the die; it never writes one.** `makeRows` errors IFP-63 on an empty
