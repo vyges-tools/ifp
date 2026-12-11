@@ -69,9 +69,11 @@ MAKE-TRACKS:
   layer with a non-zero routing level is taken from the LEF; --track gives one layer explicitly,
   in MICRONS, which is the form a technology's .tracks file uses. Repeatable.
   --track-mask gives a multi-mask layer's tracks their masks (DEF TRACKS ... MASK FIRST
-  [SAMEMASK]): the first track gets mask FIRST and the masks alternate track by track, which is
-  the colour grid the layer's wires are coloured by. Repeatable; an extension, the reference
-  make_tracks writes no track masks.
+  [SAMEMASK]): the layer's first track gets mask FIRST and the masks alternate track by track
+  over all of its patterns together, in coordinate order, which is the colour grid the layer's
+  wires are coloured by. Each pattern is written with the DEF mask that says this; a grid no DEF
+  mask can say, or a layer that already has tracks, is refused. Repeatable; an extension, the
+  reference make_tracks writes no track masks.
 
 OPTIONS:
   --die-area 'x1 y1 x2 y2'   die rectangle, in MICRONS
@@ -1890,7 +1892,8 @@ fn make_tracks(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut made: Vec<serde_json::Value> = Vec::new();
+    // The patterns each call adds, in call order; skipped layers are reported here as before.
+    let mut laid: Vec<(&String, vyges_ifp::TrackPattern, vyges_ifp::TrackPattern)> = Vec::new();
     for (layer, xoff, xpitch, yoff, ypitch) in &work {
         // ⛔ **`layer_get_min_width` returns u32; every comparison it feeds is i32.** Widening
         // the arithmetic instead would change the guards on any layer near the die edge, and no
@@ -1932,15 +1935,64 @@ fn make_tracks(args: &[String]) -> ExitCode {
                 continue;
             }
         };
-        // ⛔ X then Y, on one grid -- `makeTracks`'s order. A --track-mask layer gets its DEF
-        // track mask on both axes; without one the patterns are written exactly as upstream's.
-        let mask = track_masks.iter().find(|m| &m.layer == layer);
-        let (first, same) = mask.map_or((0, false), |m| (m.first_mask as i32, m.same_mask));
-        if let Err(e) = db.add_track_pattern_x_masked(layer, px.origin, px.count, px.step, first, same) {
+        laid.push((layer, px, py));
+    }
+
+    // A --track-mask layer's masks, planned over all of its patterns (preferred direction), then
+    // spread over its add calls by odb's shared mask list (`vyges_ifp::mask_per_call`).
+    let directions: std::collections::HashMap<String, String> =
+        db.layers_with_direction().unwrap_or_default().into_iter().collect();
+    let mut calls: std::collections::HashMap<&str, std::collections::VecDeque<(u8, bool)>> =
+        std::collections::HashMap::new();
+    let mut given: std::collections::HashMap<&str, Vec<(u8, bool)>> = std::collections::HashMap::new();
+    for m in &track_masks {
+        // ⛔ The shared list is indexed from the grid's first pattern: masks appended after
+        // patterns already there would be read against the wrong ones. Refused, nothing written.
+        let (ex, ey) = db.track_patterns(&m.layer).unwrap_or_default();
+        if !ex.is_empty() || !ey.is_empty() {
+            diag!("vyges-ifp make-tracks: --track-mask {}: the layer already has tracks; masks \
+                   added after them would be read against the wrong patterns", m.layer);
+            return ExitCode::from(2);
+        }
+        let horizontal = directions.get(&m.layer).is_some_and(|d| d == "HORIZONTAL");
+        let preferred: Vec<vyges_ifp::TrackPattern> = laid
+            .iter()
+            .filter(|(l, ..)| **l == m.layer)
+            .map(|(_, px, py)| if horizontal { *py } else { *px })
+            .collect();
+        let planned = match vyges_ifp::plan_track_masks(
+            &preferred,
+            m.first_mask,
+            m.same_mask,
+            db.layer_get_num_masks(&m.layer),
+        ) {
+            Ok(p) => p,
+            Err(why) => {
+                diag!("vyges-ifp make-tracks: {} {why}", m.layer);
+                return ExitCode::from(2);
+            }
+        };
+        calls.insert(m.layer.as_str(), vyges_ifp::mask_per_call(&planned).into());
+        given.insert(m.layer.as_str(), planned);
+    }
+
+    let mut made: Vec<serde_json::Value> = Vec::new();
+    let mut nth: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (layer, px, py) in &laid {
+        // ⛔ X then Y, on one grid -- `makeTracks`'s order. A layer without --track-mask is
+        // written exactly as upstream writes it (no mask).
+        let take = |q: &mut std::collections::VecDeque<(u8, bool)>| {
+            q.pop_front().map_or((0, false), |(f, s)| (f as i32, s))
+        };
+        let ((fx, sx), (fy, sy)) = match calls.get_mut(layer.as_str()) {
+            Some(q) => (take(q), take(q)),
+            None => ((0, false), (0, false)),
+        };
+        if let Err(e) = db.add_track_pattern_x_masked(layer, px.origin, px.count, px.step, fx, sx) {
             diag!("vyges-ifp make-tracks: {layer}: {e}");
             return ExitCode::from(1);
         }
-        if let Err(e) = db.add_track_pattern_y_masked(layer, py.origin, py.count, py.step, first, same) {
+        if let Err(e) = db.add_track_pattern_y_masked(layer, py.origin, py.count, py.step, fy, sy) {
             diag!("vyges-ifp make-tracks: {layer}: {e}");
             return ExitCode::from(1);
         }
@@ -1951,8 +2003,11 @@ fn make_tracks(args: &[String]) -> ExitCode {
             "x": {"origin": px.origin, "count": px.count, "step": px.step},
             "y": {"origin": py.origin, "count": py.count, "step": py.step},
         });
-        if let Some(m) = mask {
-            entry["mask"] = serde_json::json!({"first": m.first_mask, "samemask": m.same_mask});
+        if let Some(planned) = given.get(layer.as_str()) {
+            let k = nth.entry(layer.as_str()).or_insert(0);
+            let (first, same) = planned[*k];
+            *k += 1;
+            entry["mask"] = serde_json::json!({"first": first, "samemask": same});
         }
         made.push(entry);
     }
