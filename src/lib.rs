@@ -2405,19 +2405,6 @@ pub fn plan_track_masks(
     Ok(out)
 }
 
-/// The mask to pass with each `add_track_pattern_*_masked` call of one layer, in call order
-/// (X then Y per pattern pair, `makeTracks`'s order), so that reading the grid back gives every
-/// pattern `planned[i]` on both axes.
-///
-/// 🔑 odb rule (`dbTrackGrid`, pinned revision): one (first mask, samemask) list serves the X and
-/// Y patterns together, appended per call, and pattern `i` of EITHER axis reads entry `i`. So with
-/// calls X0, Y0, X1, Y1 …, entry `i` comes from call `i`, not from pattern `i`'s own call: call
-/// `c` passes `planned[c]`, and calls past the planned count pass their own pattern's mask
-/// (entries no read reaches). Valid only on a grid that held no patterns before these calls.
-pub fn mask_per_call(planned: &[(u8, bool)]) -> Vec<(u8, bool)> {
-    (0..planned.len() * 2).map(|c| planned.get(c).copied().unwrap_or(planned[c / 2])).collect()
-}
-
 #[cfg(test)]
 mod track_mask_tests {
     use super::*;
@@ -2472,16 +2459,6 @@ mod track_mask_tests {
     fn a_cycle_no_def_form_can_say_is_refused() {
         let err = plan_track_masks(&[pat(0, 4, 100), pat(50, 4, 100)], 1, false, 3).unwrap_err();
         assert!(err.contains("cannot carry"), "{err}");
-    }
-
-    /// Entry `i` of odb's shared mask list comes from call `i` (X0, Y0, X1, Y1 …).
-    #[test]
-    fn the_mask_per_call_puts_pattern_i_mask_at_entry_i() {
-        let planned = [(1, true), (2, true), (1, false)];
-        let calls = mask_per_call(&planned);
-        assert_eq!(calls.len(), 6);
-        assert_eq!(&calls[..3], &planned);
-        assert_eq!(mask_per_call(&[(2, false)]), [(2, false), (2, false)]);
     }
 
     #[test]

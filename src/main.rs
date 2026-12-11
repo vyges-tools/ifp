@@ -1938,20 +1938,21 @@ fn make_tracks(args: &[String]) -> ExitCode {
         laid.push((layer, px, py));
     }
 
-    // A --track-mask layer's masks, planned over all of its patterns (preferred direction), then
-    // spread over its add calls by odb's shared mask list (`vyges_ifp::mask_per_call`).
+    // A --track-mask layer's masks, planned over all of its patterns in the preferred direction.
+    // Pattern pair k (X and Y of one --track entry) is added with planned mask k on both axes,
+    // as acd14b6 writes a track mask on both axes; the database keeps each axis's own masks
+    // (opendb `tests/track_masks.rs`), so the pair is read back as written.
     let directions: std::collections::HashMap<String, String> =
         db.layers_with_direction().unwrap_or_default().into_iter().collect();
-    let mut calls: std::collections::HashMap<&str, std::collections::VecDeque<(u8, bool)>> =
-        std::collections::HashMap::new();
     let mut given: std::collections::HashMap<&str, Vec<(u8, bool)>> = std::collections::HashMap::new();
     for m in &track_masks {
-        // ⛔ The shared list is indexed from the grid's first pattern: masks appended after
-        // patterns already there would be read against the wrong ones. Refused, nothing written.
+        // ⛔ The cycle is planned over the patterns THIS call lays: tracks already on the layer
+        // are not in it, and a cycle laid next to them could put two neighbours on one mask.
+        // Refused, nothing written.
         let (ex, ey) = db.track_patterns(&m.layer).unwrap_or_default();
         if !ex.is_empty() || !ey.is_empty() {
-            diag!("vyges-ifp make-tracks: --track-mask {}: the layer already has tracks; masks \
-                   added after them would be read against the wrong patterns", m.layer);
+            diag!("vyges-ifp make-tracks: --track-mask {}: the layer already has tracks; the mask \
+                   cycle would not include them", m.layer);
             return ExitCode::from(2);
         }
         let horizontal = directions.get(&m.layer).is_some_and(|d| d == "HORIZONTAL");
@@ -1972,7 +1973,6 @@ fn make_tracks(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        calls.insert(m.layer.as_str(), vyges_ifp::mask_per_call(&planned).into());
         given.insert(m.layer.as_str(), planned);
     }
 
@@ -1980,19 +1980,22 @@ fn make_tracks(args: &[String]) -> ExitCode {
     let mut nth: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (layer, px, py) in &laid {
         // ⛔ X then Y, on one grid -- `makeTracks`'s order. A layer without --track-mask is
-        // written exactly as upstream writes it (no mask).
-        let take = |q: &mut std::collections::VecDeque<(u8, bool)>| {
-            q.pop_front().map_or((0, false), |(f, s)| (f as i32, s))
-        };
-        let ((fx, sx), (fy, sy)) = match calls.get_mut(layer.as_str()) {
-            Some(q) => (take(q), take(q)),
+        // written exactly as upstream writes it (no mask); with one, both patterns of the pair
+        // carry its planned mask.
+        let planned = given.get(layer.as_str()).map(|p| {
+            let k = nth.entry(layer.as_str()).or_insert(0);
+            *k += 1;
+            p[*k - 1]
+        });
+        let ((fx, sx), (fy, sy)) = match planned {
+            Some(m) => (m, m),
             None => ((0, false), (0, false)),
         };
-        if let Err(e) = db.add_track_pattern_x_masked(layer, px.origin, px.count, px.step, fx, sx) {
+        if let Err(e) = db.add_track_pattern_x_masked(layer, px.origin, px.count, px.step, i32::from(fx), sx) {
             diag!("vyges-ifp make-tracks: {layer}: {e}");
             return ExitCode::from(1);
         }
-        if let Err(e) = db.add_track_pattern_y_masked(layer, py.origin, py.count, py.step, fy, sy) {
+        if let Err(e) = db.add_track_pattern_y_masked(layer, py.origin, py.count, py.step, i32::from(fy), sy) {
             diag!("vyges-ifp make-tracks: {layer}: {e}");
             return ExitCode::from(1);
         }
@@ -2003,10 +2006,7 @@ fn make_tracks(args: &[String]) -> ExitCode {
             "x": {"origin": px.origin, "count": px.count, "step": px.step},
             "y": {"origin": py.origin, "count": py.count, "step": py.step},
         });
-        if let Some(planned) = given.get(layer.as_str()) {
-            let k = nth.entry(layer.as_str()).or_insert(0);
-            let (first, same) = planned[*k];
-            *k += 1;
+        if let Some((first, same)) = planned {
             entry["mask"] = serde_json::json!({"first": first, "samemask": same});
         }
         made.push(entry);
