@@ -2354,9 +2354,135 @@ pub fn track_mask_refusal(m: &TrackMask, layer_type: &str, num_masks: u32) -> Op
     None
 }
 
+/// The DEF track mask of each preferred-direction pattern of one layer, so that the layer's
+/// tracks, all patterns together in coordinate order, take `first_mask` and then cycle through
+/// the masks (or all stay on it with `same_mask`).
+///
+/// One pattern: the request as given. Several (the non-uniform grid `make_tracks` lays for a
+/// first/last-pitch layer: one pattern per track of a row, each stepping a row height, or several
+/// `--track` entries for one layer): a DEF mask belongs to one pattern and cycles along THAT
+/// pattern only, so one first mask on every pattern would give all the tracks of a row the same
+/// mask. Each pattern instead gets the mask its first track takes in the layer-wide cycle, with
+/// SAMEMASK when every track of the pattern takes the same one. A pattern whose tracks follow
+/// neither DEF form is refused with the reason: DEF cannot say it, and no mask is invented.
+pub fn plan_track_masks(
+    patterns: &[TrackPattern],
+    first_mask: u8,
+    same_mask: bool,
+    num_masks: u32,
+) -> Result<Vec<(u8, bool)>, String> {
+    if same_mask || patterns.len() < 2 {
+        return Ok(vec![(first_mask, same_mask); patterns.len()]);
+    }
+    let lines = |p: TrackPattern| (0..p.count.max(0)).map(move |k| p.origin as i64 + k as i64 * p.step as i64);
+    let mut order: Vec<i64> = patterns.iter().copied().flat_map(lines).collect();
+    order.sort_unstable();
+    order.dedup();
+    let n = num_masks.max(1) as i64;
+    let mask_at = |c: i64| -> u8 {
+        let rank = order.binary_search(&c).expect("every line is in the order") as i64;
+        ((first_mask as i64 - 1 + rank) % n) as u8 + 1
+    };
+    let mut out = Vec::with_capacity(patterns.len());
+    for (k, p) in patterns.iter().enumerate() {
+        let masks: Vec<u8> = lines(*p).map(mask_at).collect();
+        let Some(&first) = masks.first() else {
+            out.push((first_mask, false));
+            continue;
+        };
+        if masks.len() > 1 && masks.iter().all(|&m| m == first) {
+            out.push((first, true));
+        } else if masks.iter().enumerate().all(|(j, &m)| m as i64 == (first as i64 - 1 + j as i64) % n + 1) {
+            out.push((first, false));
+        } else {
+            return Err(format!(
+                "--track-mask: pattern {k} (origin {}, step {}) cannot carry the layer's mask cycle: \
+                 a DEF track mask either cycles along one pattern or stays on one mask",
+                p.origin, p.step
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The mask to pass with each `add_track_pattern_*_masked` call of one layer, in call order
+/// (X then Y per pattern pair, `makeTracks`'s order), so that reading the grid back gives every
+/// pattern `planned[i]` on both axes.
+///
+/// 🔑 odb rule (`dbTrackGrid`, pinned revision): one (first mask, samemask) list serves the X and
+/// Y patterns together, appended per call, and pattern `i` of EITHER axis reads entry `i`. So with
+/// calls X0, Y0, X1, Y1 …, entry `i` comes from call `i`, not from pattern `i`'s own call: call
+/// `c` passes `planned[c]`, and calls past the planned count pass their own pattern's mask
+/// (entries no read reaches). Valid only on a grid that held no patterns before these calls.
+pub fn mask_per_call(planned: &[(u8, bool)]) -> Vec<(u8, bool)> {
+    (0..planned.len() * 2).map(|c| planned.get(c).copied().unwrap_or(planned[c / 2])).collect()
+}
+
 #[cfg(test)]
 mod track_mask_tests {
     use super::*;
+
+    fn pat(origin: i32, count: i32, step: i32) -> TrackPattern {
+        TrackPattern { origin, count, step }
+    }
+
+    /// The DEF reading of a pattern's mask: the first track's, then cycling (or held, SAMEMASK).
+    fn def_masks(p: &TrackPattern, (first, same): (u8, bool), n: i64) -> Vec<(i64, u8)> {
+        (0..p.count as i64)
+            .map(|k| {
+                let m = if same { first } else { ((first as i64 - 1 + k) % n) as u8 + 1 };
+                (p.origin as i64 + k * p.step as i64, m)
+            })
+            .collect()
+    }
+
+    /// Every planned grid, read back by the DEF rule, alternates in coordinate order from the
+    /// requested first mask. Eight tracks per row (an even count): each pattern holds one mask.
+    #[test]
+    fn a_non_uniform_grid_alternates_across_patterns_not_along_each() {
+        // A row of 360 with tracks at 30 + 50k (k < 7) and the row-boundary track at 360.
+        let mut pats: Vec<TrackPattern> = (0..7).map(|k| pat(30 + 50 * k, 4, 360)).collect();
+        pats.push(pat(360, 4, 360));
+        let plan = plan_track_masks(&pats, 2, false, 2).unwrap();
+        assert!(plan.iter().all(|&(_, same)| same), "{plan:?}");
+        let mut all: Vec<(i64, u8)> = pats.iter().zip(&plan).flat_map(|(p, &m)| def_masks(p, m, 2)).collect();
+        all.sort_unstable();
+        assert_eq!(all[0].1, 2);
+        assert!(all.windows(2).all(|w| w[0].1 != w[1].1), "{all:?}");
+    }
+
+    /// Seven tracks per row (odd): the layer-wide cycle runs along each pattern, so each pattern
+    /// cycles from its own first mask.
+    #[test]
+    fn an_odd_track_count_per_row_cycles_along_each_pattern() {
+        let pats: Vec<TrackPattern> = (0..7).map(|k| pat(30 + 50 * k, 5, 350)).collect();
+        let plan = plan_track_masks(&pats, 1, false, 2).unwrap();
+        assert_eq!(plan, (0..7).map(|k| (if k % 2 == 0 { 1 } else { 2 }, false)).collect::<Vec<_>>());
+    }
+
+    /// One pattern, or SAMEMASK, is the request as given.
+    #[test]
+    fn one_pattern_or_samemask_is_the_request_as_given() {
+        assert_eq!(plan_track_masks(&[pat(20, 10, 90)], 2, false, 2).unwrap(), [(2, false)]);
+        assert_eq!(plan_track_masks(&[pat(0, 3, 10), pat(5, 3, 10)], 1, true, 2).unwrap(), [(1, true), (1, true)]);
+    }
+
+    /// Three masks and two tracks per period: no DEF form says it, so the plan is refused.
+    #[test]
+    fn a_cycle_no_def_form_can_say_is_refused() {
+        let err = plan_track_masks(&[pat(0, 4, 100), pat(50, 4, 100)], 1, false, 3).unwrap_err();
+        assert!(err.contains("cannot carry"), "{err}");
+    }
+
+    /// Entry `i` of odb's shared mask list comes from call `i` (X0, Y0, X1, Y1 …).
+    #[test]
+    fn the_mask_per_call_puts_pattern_i_mask_at_entry_i() {
+        let planned = [(1, true), (2, true), (1, false)];
+        let calls = mask_per_call(&planned);
+        assert_eq!(calls.len(), 6);
+        assert_eq!(&calls[..3], &planned);
+        assert_eq!(mask_per_call(&[(2, false)]), [(2, false), (2, false)]);
+    }
 
     #[test]
     fn a_track_mask_is_layer_first_mask_and_an_optional_samemask() {

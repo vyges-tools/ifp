@@ -445,3 +445,67 @@ fn a_track_mask_on_a_single_mask_layer_is_refused() {
     }
     assert_eq!(std::fs::read(&p).expect("reads"), before, "nothing written");
 }
+
+/// The masks of every Y pattern of `layer`, by the DEF rule (the first track's mask, then
+/// cycling over two masks; SAMEMASK holds it), as (y, mask) in coordinate order.
+fn def_track_masks_y(db: &Db, layer: &str) -> Vec<(i32, u8)> {
+    let (_, py) = db.track_patterns(layer).expect("patterns");
+    let (_, my) = db.track_pattern_masks(layer).expect("masks");
+    assert_eq!(py.len(), my.len());
+    let mut v: Vec<(i32, u8)> = py
+        .iter()
+        .zip(&my)
+        .flat_map(|(&(o, n, s), m)| {
+            (0..n).map(move |k| (o + k * s, if m.same_mask { m.first_mask } else { ((m.first_mask as i32 - 1 + k) % 2) as u8 + 1 }))
+        })
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// Several patterns on one layer (here two `--track` entries for the horizontal M1, interleaved
+/// rows of tracks): the layer's tracks, all patterns together in coordinate order, alternate from
+/// the requested first mask. A DEF mask cycles along ONE pattern, so each pattern carries the mask
+/// its tracks take (here SAMEMASK, two tracks per step), and odb's one mask list for both axes
+/// reads every pattern back with it. One first mask on both patterns would put neighbouring
+/// tracks on the same mask.
+#[test]
+fn track_masks_alternate_across_all_of_a_layers_patterns() {
+    let p = masked_stack("tm-multi.odb");
+    let (code, out) = run(&[
+        "make-tracks", p.to_str().unwrap(),
+        "--track", "M1:0.05,0.1,0.05,0.2", "--track", "M1:0.05,0.1,0.15,0.2", "--track-mask", "M1:1",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let db = Db::open(&p).expect("opens");
+    let ys = def_track_masks_y(&db, "M1");
+    assert_eq!(ys.len(), 20, "{ys:?}");
+    assert_eq!(ys[0], (50, 1));
+    assert!(ys.windows(2).all(|w| w[0].1 != w[1].1), "neighbouring tracks share a mask: {ys:?}");
+    let (mx, my) = db.track_pattern_masks("M1").expect("masks");
+    assert_eq!(mx, my, "both axes read the same masks back");
+    let def = scratch("tm-multi.def");
+    db.write_def(&def).expect("writes DEF");
+    let text = std::fs::read_to_string(&def).expect("reads DEF");
+    assert!(text.contains("STEP 200 MASK 1 SAMEMASK LAYER M1"), "{text}");
+    assert!(text.contains("STEP 200 MASK 2 SAMEMASK LAYER M1"), "{text}");
+}
+
+/// A track mask on a layer that already has tracks is refused and nothing is written: odb's
+/// mask list is indexed from the grid's first pattern, so masks appended after existing patterns
+/// would be read against the wrong ones.
+#[test]
+fn a_track_mask_on_a_layer_that_already_has_tracks_is_refused() {
+    let p = masked_stack("tm-again.odb");
+    let (code, out) = run(&["make-tracks", p.to_str().unwrap(), "--track", "M1:0.05,0.1,0.05,0.2"]);
+    assert_eq!(code, 0, "{out}");
+    let before = std::fs::read(&p).expect("reads");
+    let out = Command::new(BIN)
+        .args(["make-tracks", p.to_str().unwrap(), "--track", "M1:0.05,0.1,0.15,0.2", "--track-mask", "M1:1"])
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("already has tracks"), "{said}");
+    assert_eq!(std::fs::read(&p).expect("reads"), before, "nothing written");
+}
